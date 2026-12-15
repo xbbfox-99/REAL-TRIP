@@ -48,6 +48,7 @@ function cleanJsonString(str: string): string {
 }
 
 const DEFAULT_MODEL = 'gemini-3.8-flash';
+const FALLBACK_MODEL = 'gemini-2.5-flash';
 const GEMINI_TIMEOUT_MS = 60_000;
 
 async function generateContentWithTimeout(ai: GoogleGenAI, params: any, timeoutMs = GEMINI_TIMEOUT_MS) {
@@ -58,13 +59,19 @@ async function generateContentWithTimeout(ai: GoogleGenAI, params: any, timeoutM
     }, timeoutMs);
   });
 
+  const runWithFallback = async () => {
+    try {
+      return await ai.models.generateContent({ ...params, model: DEFAULT_MODEL });
+    } catch (err: any) {
+      console.warn(`Gemini model ${DEFAULT_MODEL} failed, retrying with ${FALLBACK_MODEL}:`, err.message || err);
+      return await ai.models.generateContent({ ...params, model: FALLBACK_MODEL });
+    }
+  };
+
   try {
-    return await Promise.race([
-      ai.models.generateContent({ ...params, model: DEFAULT_MODEL }),
-      timeoutPromise,
-    ]);
+    return await Promise.race([runWithFallback(), timeoutPromise]);
   } catch (err: any) {
-    console.error(`Gemini model ${DEFAULT_MODEL} error:`, err.message || err);
+    console.error(`Gemini generation error:`, err.message || err);
     throw err;
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
@@ -75,8 +82,8 @@ async function generateContentStreamWithFallback(ai: GoogleGenAI, params: any) {
   try {
     return await ai.models.generateContentStream({ ...params, model: DEFAULT_MODEL });
   } catch (err: any) {
-    console.error(`Gemini stream model ${DEFAULT_MODEL} error:`, err.message || err);
-    throw err;
+    console.warn(`Gemini stream model ${DEFAULT_MODEL} failed, retrying with ${FALLBACK_MODEL}:`, err.message || err);
+    return await ai.models.generateContentStream({ ...params, model: FALLBACK_MODEL });
   }
 }
 

@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Camera, Plus, Trash2, Users, User, ArrowRightLeft, Loader2, CheckCircle2, List, Wallet, PieChart, X, ChevronUp, ChevronDown, Download } from 'lucide-react';
+import { Camera, Plus, Trash2, Users, User, ArrowRightLeft, Loader2, CheckCircle2, List, Wallet, PieChart, X, ChevronUp, ChevronDown, Download, Key } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { collection, addDoc, deleteDoc, updateDoc, onSnapshot, query, doc } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { JPY_TWD, KRW_TWD } from '../constants';
 import { Expense, SplitExpense, CurrencyType } from '../types';
-import { scanReceipt } from '../services/gemini';
+import { scanReceipt, getStoredGeminiApiKey, setStoredGeminiApiKey } from '../services/gemini';
 import { cn } from '../lib/utils';
 import { useTrip } from '../context/TripContext';
 
@@ -135,6 +135,10 @@ export const BudgetView: React.FC = () => {
   }, [currentMember]);
 
   const [showAnalytics, setShowAnalytics] = useState(false);
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeyNotice, setApiKeyNotice] = useState('');
+  const [hasLocalKey, setHasLocalKey] = useState(() => Boolean(getStoredGeminiApiKey()));
   
   const [isScanning, setIsScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState<'idle' | 'success' | 'error'>('idle');
@@ -273,7 +277,22 @@ export const BudgetView: React.FC = () => {
     } catch (err: any) {
       console.error("Scanning Error:", err);
       setScanStatus('error');
-      alert(`辨識遭遇問題：${err.message || '請確認發票照片清晰並重試'}`);
+      const msg = err?.message || '';
+      if (msg === 'NO_API_KEY_NEEDS_KEY') {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('請先設定個人的 Gemini API Key，即可直接拍照掃描發票！');
+        setShowApiKeyModal(true);
+      } else if (msg === 'INVALID_API_KEY') {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('目前的 Gemini API Key 無效或權限不足，請檢查後重新儲存。');
+        setShowApiKeyModal(true);
+      } else if (msg === 'QUOTA_EXCEEDED' || msg.includes('429')) {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('AI 辨識額度暫時已滿，請稍後再試或更換個人的 Gemini API Key。');
+        setShowApiKeyModal(true);
+      } else {
+        alert(`辨識遭遇問題：${msg || '請確認發票照片清晰並重試'}`);
+      }
     } finally {
       setIsScanning(false);
       e.target.value = '';
@@ -626,7 +645,7 @@ export const BudgetView: React.FC = () => {
   return (
     <div className="p-6 pb-24 space-y-12">
       {/* Header */}
-      <div className="flex justify-between items-start mb-12">
+      <div className="flex justify-between items-start mb-12 gap-3">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Wallet className="w-5 h-5 text-primary" />
@@ -644,6 +663,25 @@ export const BudgetView: React.FC = () => {
             </p>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setApiKeyInput(getStoredGeminiApiKey());
+            setApiKeyNotice('');
+            setShowApiKeyModal(true);
+          }}
+          className="flex items-center gap-1.5 px-3 py-2 bg-surface border border-border hover:border-primary text-[10px] font-black tracking-wider text-zinc-600 hover:text-primary transition-colors shrink-0"
+          title="設定個人 Gemini API Key（供 GitHub Pages 掃發票使用）"
+        >
+          <Key className="w-3.5 h-3.5" />
+          <span>AI 金鑰</span>
+          <span
+            className={cn(
+              "w-2 h-2 rounded-full",
+              hasLocalKey ? "bg-emerald-500" : "bg-zinc-300"
+            )}
+          />
+        </button>
       </div>
 
       {/* Tabs */}
@@ -1589,6 +1627,102 @@ export const BudgetView: React.FC = () => {
               >
                 關閉分析
               </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Gemini API Key Settings Modal (stored locally on this device only) */}
+      <AnimatePresence>
+        {showApiKeyModal && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowApiKeyModal(false)}
+              className="absolute inset-0"
+            />
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 12 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 12 }}
+              className="bg-white w-full max-w-md p-6 border-2 border-zinc-900 shadow-2xl relative z-10 space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
+                <div className="flex items-center gap-2 text-primary">
+                  <Key className="w-5 h-5" />
+                  <h3 className="font-black text-lg text-zinc-900 tracking-tight">Gemini AI 金鑰設定</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowApiKeyModal(false)}
+                  className="p-1 text-zinc-400 hover:text-zinc-700"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {apiKeyNotice && (
+                <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold leading-relaxed">
+                  {apiKeyNotice}
+                </div>
+              )}
+
+              <p className="text-xs text-zinc-600 font-medium leading-relaxed">
+                在 GitHub Pages 靜態網頁使用「拍照掃發票」或「即時 AI 景點導覽」時，需填入你個人的 Gemini API Key。金鑰<b>只會儲存在這支手機的瀏覽器中</b>，不會上傳到 GitHub 或資料庫。
+              </p>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-zinc-400 block">
+                  Gemini API Key
+                </label>
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="AIzaSy..."
+                  autoComplete="off"
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-zinc-300 focus:outline-none focus:border-primary"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoredGeminiApiKey(apiKeyInput);
+                    setHasLocalKey(Boolean(apiKeyInput.trim()));
+                    setApiKeyNotice('');
+                    setShowApiKeyModal(false);
+                  }}
+                  className="w-full bg-primary text-white py-3 text-xs font-black uppercase tracking-wider hover:opacity-90 transition-all shadow"
+                >
+                  儲存金鑰
+                </button>
+                {hasLocalKey && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStoredGeminiApiKey('');
+                      setApiKeyInput('');
+                      setHasLocalKey(false);
+                      setApiKeyNotice('');
+                    }}
+                    className="w-full py-2 text-xs font-bold text-zinc-500 hover:text-rose-600 border border-zinc-200 hover:border-rose-200 transition-colors"
+                  >
+                    清除本機金鑰
+                  </button>
+                )}
+                <a
+                  href="https://aistudio.google.com/app/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full text-center text-xs font-semibold text-rose-500 hover:underline py-2"
+                >
+                  👉 前往 Google AI Studio 免費取得 Gemini API Key
+                </a>
+              </div>
             </motion.div>
           </div>
         )}
