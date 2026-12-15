@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, StickyNote, Trash2, Check, Sparkles } from 'lucide-react';
 import { ItineraryItem } from '../types';
@@ -28,7 +28,6 @@ export const NoteModal: React.FC<NoteModalProps> = ({
   onClose,
   item,
   dayIndex,
-  itemIndex,
   initialNote = '',
   onSave,
   onDelete,
@@ -36,13 +35,18 @@ export const NoteModal: React.FC<NoteModalProps> = ({
 }) => {
   const [noteText, setNoteText] = useState(initialNote);
   const [isSaved, setIsSaved] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setNoteText(initialNote);
     setIsSaved(false);
   }, [initialNote, isOpen]);
 
-  if (!isOpen || !item) return null;
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
   const handleAddTag = (prefix: string) => {
     setNoteText(prev => {
@@ -54,7 +58,8 @@ export const NoteModal: React.FC<NoteModalProps> = ({
   const handleSave = () => {
     onSave(noteText);
     setIsSaved(true);
-    setTimeout(() => {
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
       onClose();
     }, 300);
   };
@@ -68,6 +73,7 @@ export const NoteModal: React.FC<NoteModalProps> = ({
 
   return (
     <AnimatePresence>
+      {isOpen && item && (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
         {/* Backdrop click */}
         <motion.div 
@@ -198,6 +204,7 @@ export const NoteModal: React.FC<NoteModalProps> = ({
           </div>
         </motion.div>
       </div>
+      )}
     </AnimatePresence>
   );
 };

@@ -5,6 +5,7 @@ export interface Tag {
 }
 
 export interface ItineraryItem {
+  id?: string;
   time?: string;
   type: 'sight' | 'food' | 'transit' | 'hotel' | 'misc';
   icon: string;

@@ -1,15 +1,27 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Camera, Plus, Trash2, Users, User, ArrowRightLeft, Loader2, CheckCircle2, GripVertical, List, JapaneseYen, PieChart, X, ChevronUp, ChevronDown, Download } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { Camera, Plus, Trash2, Users, User, ArrowRightLeft, Loader2, CheckCircle2, List, Wallet, PieChart, X, ChevronUp, ChevronDown, Download, Key } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { PieChart as RePieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
-import * as XLSX from 'xlsx';
-import { collection, addDoc, deleteDoc, onSnapshot, query, doc, orderBy } from 'firebase/firestore';
+import { collection, addDoc, deleteDoc, updateDoc, onSnapshot, query, doc } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { JPY_TWD, KRW_TWD } from '../constants';
 import { Expense, SplitExpense, CurrencyType } from '../types';
-import { scanReceipt } from '../services/gemini';
+import { scanReceipt, getStoredGeminiApiKey, setStoredGeminiApiKey } from '../services/gemini';
 import { cn } from '../lib/utils';
 import { useTrip } from '../context/TripContext';
+
+function getLocalDateString(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeDateInput(dateStr?: string): string {
+  if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
+    return dateStr.trim();
+  }
+  return getLocalDateString();
+}
 
 enum OperationType {
   CREATE = 'create',
@@ -53,10 +65,11 @@ export const BudgetView: React.FC = () => {
   const MEMBERS = currentTrip.members;
   const MEMBER_COLORS = currentTrip.memberColors;
   const CATEGORIES = currentTrip.categories;
-  const targetCurrencies: CurrencyType[] = [currentTrip.currency, 'TWD'];
+  const targetCurrencies: CurrencyType[] = useMemo(() => [currentTrip.currency, 'TWD'], [currentTrip.currency]);
 
   const [tab, setTab] = useState<'personal' | 'split'>(() => {
-    return (localStorage.getItem('budget_last_tab') as any) || 'personal';
+    const saved = localStorage.getItem('budget_last_tab');
+    return saved === 'split' ? 'split' : 'personal';
   });
   const [currency, setCurrency] = useState<CurrencyType>(currentTrip.currency);
   
@@ -65,35 +78,54 @@ export const BudgetView: React.FC = () => {
   
   // Split State from Firestore
   const [splitExpenses, setSplitExpenses] = useState<SplitExpense[]>([]);
+  const [isCloudConnected, setIsCloudConnected] = useState(false);
 
-  // Form State
+  // Personal Form State
   const [formData, setFormData] = useState({
     name: '',
     amount: '',
     preTaxAmount: '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     currency: currentTrip.currency as CurrencyType,
     category: CATEGORIES[0],
     store: '',
     items: [] as { name: string; translatedName?: string; price: number }[]
   });
 
-  // Sync currency and form default when trip switches
+  // Controlled Split Form State
+  const [splitForm, setSplitForm] = useState({
+    name: '',
+    amount: '',
+    currency: currentTrip.currency as CurrencyType,
+    payer: MEMBERS[0] || '',
+    date: getLocalDateString(),
+  });
+
+  const [currentMember, setCurrentMember] = useState(() => {
+    const parsed = parseInt(localStorage.getItem('budget_last_member') || '0', 10);
+    if (isNaN(parsed) || parsed < 0 || parsed >= MEMBERS.length) return 0;
+    return parsed;
+  });
+
+  const [splitChecked, setSplitChecked] = useState<boolean[]>(() => MEMBERS.map(() => true));
+
+  // Sync currency, member bounds, and form defaults when trip switches
   useEffect(() => {
     setCurrency(currentTrip.currency);
+    setCurrentMember(prev => (prev < 0 || prev >= currentTrip.members.length ? 0 : prev));
+    setSplitChecked(currentTrip.members.map(() => true));
     setFormData(prev => ({
       ...prev,
       currency: currentTrip.currency,
       category: currentTrip.categories[0]
     }));
-  }, [currentTrip.id, currentTrip.currency, currentTrip.categories]);
+    setSplitForm(prev => ({
+      ...prev,
+      currency: currentTrip.currency,
+      payer: currentTrip.members[0] || ''
+    }));
+  }, [currentTrip.id, currentTrip.currency, currentTrip.categories, currentTrip.members]);
 
-  const [currentMember, setCurrentMember] = useState(() => {
-    return parseInt(localStorage.getItem('budget_last_member') || '0');
-  });
-
-  const [isMigrating, setIsMigrating] = useState(false);
-  
   useEffect(() => {
     localStorage.setItem('budget_last_tab', tab);
   }, [tab]);
@@ -102,35 +134,11 @@ export const BudgetView: React.FC = () => {
     localStorage.setItem('budget_last_member', currentMember.toString());
   }, [currentMember]);
 
-  useEffect(() => {
-    const migrate = async () => {
-      setIsMigrating(true);
-      try {
-        const { getDocs, updateDoc, collection: fsCollection } = await import('firebase/firestore');
-        const collections = ['expenses', 'splitExpenses'];
-        let migratedCount = 0;
-        for (const collName of collections) {
-          const snap = await getDocs(fsCollection(db, collName));
-          for (const docSnap of snap.docs) {
-            const data = docSnap.data();
-            if (data.order === undefined) {
-              await updateDoc(docSnap.ref, { order: Date.now() + migratedCount });
-              migratedCount++;
-            }
-          }
-        }
-        if (migratedCount > 0) console.log(`✅ Migrated ${migratedCount} records with 'order' field.`);
-      } catch (err) {
-        console.error("Migration failed:", err);
-      } finally {
-        setIsMigrating(false);
-      }
-    };
-    migrate();
-  }, []);
-
   const [showAnalytics, setShowAnalytics] = useState(false);
-  const [splitChecked, setSplitChecked] = useState([true, true, true, true]);
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeyNotice, setApiKeyNotice] = useState('');
+  const [hasLocalKey, setHasLocalKey] = useState(() => Boolean(getStoredGeminiApiKey()));
   
   const [isScanning, setIsScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState<'idle' | 'success' | 'error'>('idle');
@@ -138,8 +146,16 @@ export const BudgetView: React.FC = () => {
   const [showItemsFor, setShowItemsFor] = useState<string | number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const splitFileInputRef = useRef<HTMLInputElement>(null);
+  const scanResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const currentMemberName = MEMBERS[currentMember];
+  useEffect(() => {
+    return () => {
+      if (scanResetTimerRef.current) clearTimeout(scanResetTimerRef.current);
+    };
+  }, []);
+
+  const safeMemberIndex = currentMember >= 0 && currentMember < MEMBERS.length ? currentMember : 0;
+  const currentMemberName = MEMBERS[safeMemberIndex] || '';
 
   // Firestore Sync
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
@@ -152,7 +168,11 @@ export const BudgetView: React.FC = () => {
         id: document.id 
       })) as any[];
       setExpenses(data);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'expenses'));
+      setIsCloudConnected(true);
+    }, (error) => {
+      setIsCloudConnected(false);
+      handleFirestoreError(error, OperationType.GET, 'expenses');
+    });
 
     const qSplit = query(collection(db, 'splitExpenses'));
     const unsubSplit = onSnapshot(qSplit, (snapshot) => {
@@ -161,7 +181,10 @@ export const BudgetView: React.FC = () => {
         id: document.id 
       })) as any[];
       setSplitExpenses(data);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'splitExpenses'));
+      setIsCloudConnected(true);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'splitExpenses');
+    });
 
     return () => {
       unsubExpenses();
@@ -228,21 +251,12 @@ export const BudgetView: React.FC = () => {
           itemCount: result.items ? result.items.length : 0,
         });
         if (isSplit) {
-          const splitAmountInput = document.getElementById('splitAmount') as HTMLInputElement;
-          const splitNameInput = document.getElementById('splitName') as HTMLInputElement;
-          const splitDateInput = document.getElementById('splitDate') as HTMLInputElement;
-          if (splitAmountInput) {
-            splitAmountInput.value = result.amount ? result.amount.toString() : '';
-            splitAmountInput.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-          if (splitNameInput) {
-            splitNameInput.value = result.store || '熱門景點/餐廳';
-            splitNameInput.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-          if (splitDateInput) {
-            splitDateInput.value = result.date || splitDateInput.value;
-            splitDateInput.dispatchEvent(new Event('input', { bubbles: true }));
-          }
+          setSplitForm(prev => ({
+            ...prev,
+            amount: result.amount ? result.amount.toString() : prev.amount,
+            name: result.store || '熱門景點/餐廳',
+            date: result.date ? normalizeDateInput(result.date) : prev.date,
+          }));
         } else {
           setFormData(prev => ({
             ...prev,
@@ -250,11 +264,12 @@ export const BudgetView: React.FC = () => {
             preTaxAmount: result.preTaxAmount ? result.preTaxAmount.toString() : '',
             name: result.store ? result.store : prev.name,
             store: result.store || '',
-            date: result.date || prev.date,
+            date: result.date ? normalizeDateInput(result.date) : prev.date,
             items: (result.items || []).filter(i => i.price > 0 || i.name)
           }));
         }
-        setTimeout(() => setScanStatus('idle'), 5000);
+        if (scanResetTimerRef.current) clearTimeout(scanResetTimerRef.current);
+        scanResetTimerRef.current = setTimeout(() => setScanStatus('idle'), 5000);
       } else {
         setScanStatus('error');
         alert('辨識失敗，請確保照片清晰並再次嘗試。');
@@ -262,7 +277,22 @@ export const BudgetView: React.FC = () => {
     } catch (err: any) {
       console.error("Scanning Error:", err);
       setScanStatus('error');
-      alert(`辨識遭遇問題：${err.message || '請確認發票照片清晰並重試'}`);
+      const msg = err?.message || '';
+      if (msg === 'NO_API_KEY_NEEDS_KEY') {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('請先設定個人的 Gemini API Key，即可直接拍照掃描發票！');
+        setShowApiKeyModal(true);
+      } else if (msg === 'INVALID_API_KEY') {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('目前的 Gemini API Key 無效或權限不足，請檢查後重新儲存。');
+        setShowApiKeyModal(true);
+      } else if (msg === 'QUOTA_EXCEEDED' || msg.includes('429')) {
+        setApiKeyInput(getStoredGeminiApiKey());
+        setApiKeyNotice('AI 辨識額度暫時已滿，請稍後再試或更換個人的 Gemini API Key。');
+        setShowApiKeyModal(true);
+      } else {
+        alert(`辨識遭遇問題：${msg || '請確認發票照片清晰並重試'}`);
+      }
     } finally {
       setIsScanning(false);
       e.target.value = '';
@@ -277,11 +307,10 @@ export const BudgetView: React.FC = () => {
     if (!name.trim()) return alert('請輸入項目名稱');
     if (isNaN(numAmount)) return alert('請輸入有效金額');
 
-    const dateValue = date ? new Date(date) : new Date();
-    const formattedDate = `${dateValue.getFullYear()}-${(dateValue.getMonth() + 1).toString().padStart(2, '0')}-${dateValue.getDate().toString().padStart(2, '0')}`;
+    const formattedDate = normalizeDateInput(date);
 
     const newExp: any = {
-      member: currentMember,
+      member: safeMemberIndex,
       name: name.trim(),
       amount: numAmount,
       currency,
@@ -292,7 +321,7 @@ export const BudgetView: React.FC = () => {
       tripId: currentTrip.id,
       createdAt: new Date().toISOString(),
       userId: auth.currentUser?.uid || 'guest',
-      order: Date.now() // Initial order
+      order: Date.now()
     };
 
     if (numPreTax !== undefined && !isNaN(numPreTax)) {
@@ -305,7 +334,7 @@ export const BudgetView: React.FC = () => {
         name: '',
         amount: '',
         preTaxAmount: '',
-        date: new Date().toISOString().split('T')[0],
+        date: getLocalDateString(),
         currency: currentTrip.currency,
         category: CATEGORIES[0],
         store: '',
@@ -317,28 +346,22 @@ export const BudgetView: React.FC = () => {
   };
 
   const addSplitExpense = async () => {
-    const nameEl = document.getElementById('splitName') as HTMLInputElement;
-    const amountEl = document.getElementById('splitAmount') as HTMLInputElement;
-    const currEl = document.getElementById('splitCurrency') as HTMLSelectElement;
-    const payerEl = document.getElementById('splitPayer') as HTMLSelectElement;
-    const dateEl = document.getElementById('splitDate') as HTMLInputElement;
-
-    const name = nameEl.value.trim();
-    const amount = parseFloat(amountEl.value);
+    const name = splitForm.name.trim();
+    const amount = parseFloat(splitForm.amount);
     const participants = MEMBERS.filter((_, i) => splitChecked[i]);
 
     if (!name) return alert('請輸入活動名稱');
     if (isNaN(amount)) return alert('請輸入有效金額');
     if (participants.length === 0) return alert('請至少選擇一位分攤成員');
 
-    const dateValue = dateEl.value ? new Date(dateEl.value) : new Date();
-    const formattedDate = `${dateValue.getFullYear()}-${(dateValue.getMonth() + 1).toString().padStart(2, '0')}-${dateValue.getDate().toString().padStart(2, '0')}`;
+    const formattedDate = normalizeDateInput(splitForm.date);
+    const payer = MEMBERS.includes(splitForm.payer) ? splitForm.payer : (MEMBERS[0] || '');
 
     const newSplit = {
       name,
       amount,
-      currency: currEl.value as CurrencyType,
-      payer: payerEl.value,
+      currency: splitForm.currency,
+      payer,
       participants,
       date: formattedDate,
       tripId: currentTrip.id,
@@ -349,14 +372,17 @@ export const BudgetView: React.FC = () => {
 
     try {
       await addDoc(collection(db, 'splitExpenses'), newSplit);
-      nameEl.value = '';
-      amountEl.value = '';
+      setSplitForm(prev => ({
+        ...prev,
+        name: '',
+        amount: ''
+      }));
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'splitExpenses');
     }
   };
 
-  const convert = (amount: number, from: CurrencyType | string, to: CurrencyType | string) => {
+  const convert = useCallback((amount: number, from: CurrencyType | string, to: CurrencyType | string) => {
     if (from === to) return amount;
     let twd = amount;
     if (from === 'JPY') twd = amount * JPY_TWD;
@@ -366,49 +392,57 @@ export const BudgetView: React.FC = () => {
     if (to === 'JPY') return twd / JPY_TWD;
     if (to === 'KRW') return twd / KRW_TWD;
     return twd;
-  };
+  }, []);
 
-  const format = (amount: number, curr: CurrencyType | string) => {
+  const format = useCallback((amount: number, curr: CurrencyType | string) => {
     const symbol = curr === 'JPY' ? '¥' : curr === 'KRW' ? '₩' : '$';
     return `${symbol}${Math.round(amount).toLocaleString()}`;
-  };
+  }, []);
 
-  const tripExpenses = expenses.filter(e => {
+  const tripExpenses = useMemo(() => expenses.filter(e => {
     if (currentTrip.id === 'osaka') {
       return !e.tripId || e.tripId === 'osaka';
     }
     return e.tripId === currentTrip.id;
-  });
+  }), [expenses, currentTrip.id]);
 
-  const tripSplitExpenses = splitExpenses.filter(e => {
+  const tripSplitExpenses = useMemo(() => splitExpenses.filter(e => {
     if (currentTrip.id === 'osaka') {
       return !e.tripId || e.tripId === 'osaka';
     }
     return e.tripId === currentTrip.id;
-  });
+  }), [splitExpenses, currentTrip.id]);
 
-  const memberExpenses = tripExpenses
-    .filter(e => {
-      // Robust comparison: handle string vs number for member ID
-      const mId = typeof e.member === 'string' ? parseInt(e.member) : e.member;
-      return mId === currentMember;
-    })
-    .sort((a, b) => {
-      // Primary sort by date (Newest first) - handle invalid dates
+  const sortByDateAndOrder = useCallback(<T extends { date?: string; order?: number }>(list: T[]) => {
+    return [...list].sort((a, b) => {
       const dateA = a.date ? new Date(a.date).getTime() : 0;
       const dateB = b.date ? new Date(b.date).getTime() : 0;
-      
       const timeA = isNaN(dateA) ? 0 : dateA;
       const timeB = isNaN(dateB) ? 0 : dateB;
-
       if (timeB !== timeA) return timeB - timeA;
-      
-      // Secondary sort by order (Newest/Highest first)
       const orderA = a.order ?? 0;
       const orderB = b.order ?? 0;
       return orderB - orderA;
     });
-  const totalPersonal = memberExpenses.reduce((acc, e) => acc + convert(e.amount, e.currency, currency), 0);
+  }, []);
+
+  const memberExpenses = useMemo(() => {
+    const filtered = tripExpenses.filter(e => {
+      const mId = typeof e.member === 'string' ? parseInt(e.member, 10) : e.member;
+      return mId === safeMemberIndex;
+    });
+    return sortByDateAndOrder(filtered);
+  }, [tripExpenses, safeMemberIndex, sortByDateAndOrder]);
+
+  const sortedSplitExpenses = useMemo(
+    () => sortByDateAndOrder(tripSplitExpenses),
+    [tripSplitExpenses, sortByDateAndOrder]
+  );
+
+  const totalPersonal = useMemo(
+    () => memberExpenses.reduce((acc, e) => acc + convert(e.amount, e.currency, currency), 0),
+    [memberExpenses, convert, currency]
+  );
 
   const stripYear = (dateStr: string) => {
     const parts = dateStr.split(/[/-]/);
@@ -421,7 +455,6 @@ export const BudgetView: React.FC = () => {
 
   const updateExpenseCategory = async (id: string, newCategory: string) => {
     try {
-      const { updateDoc } = await import('firebase/firestore');
       await updateDoc(doc(db, 'expenses', id), { category: newCategory });
       setEditingCategoryId(null);
     } catch (error) {
@@ -433,83 +466,68 @@ export const BudgetView: React.FC = () => {
     const index = memberExpenses.findIndex(e => e.id === id);
     if (index === -1) return;
     
-    let targetIndex = -1;
-    if (direction === 'up' && index > 0) targetIndex = index - 1;
-    else if (direction === 'down' && index < memberExpenses.length - 1) targetIndex = index + 1;
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= memberExpenses.length) return;
 
-    if (targetIndex !== -1) {
-      const item1 = memberExpenses[index];
-      const item2 = memberExpenses[targetIndex];
-      
-      const order1 = item1.order ?? (Date.now() - index);
-      const order2 = item2.order ?? (Date.now() - targetIndex);
+    const item1 = memberExpenses[index];
+    const item2 = memberExpenses[targetIndex];
+    // Primary sort is by date, so only swap order between items on the same date
+    if (item1.date !== item2.date) return;
 
-      try {
-        const { updateDoc } = await import('firebase/firestore');
-        await Promise.all([
-          updateDoc(doc(db, 'expenses', String(item1.id)), { order: order2 }),
-          updateDoc(doc(db, 'expenses', String(item2.id)), { order: order1 })
-        ]);
-      } catch (error) {
-        console.error("Order update failed:", error);
-      }
+    let nextOrder1 = item2.order ?? (Date.now() - targetIndex);
+    let nextOrder2 = item1.order ?? (Date.now() - index);
+    if (nextOrder1 === nextOrder2) {
+      if (direction === 'up') nextOrder1 += 1;
+      else nextOrder2 += 1;
+    }
+
+    try {
+      await Promise.all([
+        updateDoc(doc(db, 'expenses', String(item1.id)), { order: nextOrder1 }),
+        updateDoc(doc(db, 'expenses', String(item2.id)), { order: nextOrder2 })
+      ]);
+    } catch (error) {
+      console.error("Order update failed:", error);
     }
   };
 
   const moveSplitExpense = async (id: string, direction: 'up' | 'down') => {
-    const sortedSplit = [...tripSplitExpenses].sort((a, b) => {
-      // Primary sort by date (Newest first)
-      const dateA = a.date ? new Date(a.date).getTime() : 0;
-      const dateB = b.date ? new Date(b.date).getTime() : 0;
-      const timeA = isNaN(dateA) ? 0 : dateA;
-      const timeB = isNaN(dateB) ? 0 : dateB;
-      if (timeB !== timeA) return timeB - timeA;
-      // Secondary sort by order
-      const orderA = a.order ?? 0;
-      const orderB = b.order ?? 0;
-      return orderB - orderA;
-    });
-    const index = sortedSplit.findIndex(e => e.id === id);
+    const index = sortedSplitExpenses.findIndex(e => e.id === id);
     if (index === -1) return;
     
-    let targetIndex = -1;
-    if (direction === 'up' && index > 0) targetIndex = index - 1;
-    else if (direction === 'down' && index < sortedSplit.length - 1) targetIndex = index + 1;
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= sortedSplitExpenses.length) return;
 
-    if (targetIndex !== -1) {
-      const item1 = sortedSplit[index];
-      const item2 = sortedSplit[targetIndex];
-      
-      const order1 = item1.order ?? (Date.now() - index);
-      const order2 = item2.order ?? (Date.now() - targetIndex);
+    const item1 = sortedSplitExpenses[index];
+    const item2 = sortedSplitExpenses[targetIndex];
+    // Primary sort is by date, so only swap order between items on the same date
+    if (item1.date !== item2.date) return;
 
-      try {
-        const { updateDoc } = await import('firebase/firestore');
-        await Promise.all([
-          updateDoc(doc(db, 'splitExpenses', String(item1.id)), { order: order2 }),
-          updateDoc(doc(db, 'splitExpenses', String(item2.id)), { order: order1 })
-        ]);
-      } catch (error) {
-        console.error("Order update failed:", error);
-      }
+    let nextOrder1 = item2.order ?? (Date.now() - targetIndex);
+    let nextOrder2 = item1.order ?? (Date.now() - index);
+    if (nextOrder1 === nextOrder2) {
+      if (direction === 'up') nextOrder1 += 1;
+      else nextOrder2 += 1;
+    }
+
+    try {
+      await Promise.all([
+        updateDoc(doc(db, 'splitExpenses', String(item1.id)), { order: nextOrder1 }),
+        updateDoc(doc(db, 'splitExpenses', String(item2.id)), { order: nextOrder2 })
+      ]);
+    } catch (error) {
+      console.error("Order update failed:", error);
     }
   };
 
-  const updateMemberExpensesOrder = () => {
-    // This is now handled by Firestore snapshots
-  };
-
-  const updateSplitOrder = () => {
-    // This is now handled by Firestore snapshots
-  };
-
-  const exportSplitToExcel = () => {
+  const exportSplitToExcel = async () => {
+    const XLSX = await import('xlsx');
     // 1. Prepare Detailed List
     const detailedData = [...tripSplitExpenses].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()).map(se => ({
       '日期': se.date,
       '項目': se.name,
       '付款人': se.payer,
-      '參與分攤人員': se.participants.join(', '),
+      '參與分攤人員': (se.participants || []).join(', '),
       '原始金額': se.amount,
       '幣別': se.currency,
       [`轉換金額(${currency})`]: Math.round(convert(se.amount, se.currency, currency))
@@ -520,10 +538,10 @@ export const BudgetView: React.FC = () => {
       let paid = 0;
       let share = 0;
       tripSplitExpenses.forEach(se => {
+        const count = se.participants?.length || 0;
         const disp = convert(se.amount, se.currency, currency);
-        const per = disp / se.participants.length;
         if (se.payer === m) paid += disp;
-        if (se.participants.includes(m)) share += per;
+        if (count > 0 && se.participants.includes(m)) share += disp / count;
       });
       return {
         '成員': m,
@@ -533,27 +551,24 @@ export const BudgetView: React.FC = () => {
       };
     });
 
-    // Create workbook
     const wb = XLSX.utils.book_new();
-    
-    // Add Group Detailed Sheet
     const wsDetails = XLSX.utils.json_to_sheet(detailedData);
     XLSX.utils.book_append_sheet(wb, wsDetails, "團體分帳總表");
 
-    // Add Individual Member Detail Sheets
     MEMBERS.forEach(m => {
       const memberDetails = tripSplitExpenses
-        .filter(se => se.payer === m || se.participants.includes(m))
+        .filter(se => se.payer === m || (se.participants || []).includes(m))
         .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
         .map(se => {
+          const count = se.participants?.length || 0;
           const totalInDisplayCurrency = convert(se.amount, se.currency, currency);
-          const myShareInDisplayCurrency = se.participants.includes(m) ? totalInDisplayCurrency / se.participants.length : 0;
+          const myShareInDisplayCurrency = count > 0 && se.participants.includes(m) ? totalInDisplayCurrency / count : 0;
           const myPaymentInDisplayCurrency = se.payer === m ? totalInDisplayCurrency : 0;
           
           return {
             '日期': se.date,
             '項目': se.name,
-            '角色': se.payer === m ? (se.participants.includes(m) ? '付款人+參與者' : '僅代墊') : '參與者',
+            '角色': se.payer === m ? ((se.participants || []).includes(m) ? '付款人+參與者' : '僅代墊') : '參與者',
             [`原始總額(${se.currency})`]: se.amount,
             [`個人代墊(${currency})`]: Math.round(myPaymentInDisplayCurrency),
             [`個人應付(${currency})`]: Math.round(myShareInDisplayCurrency),
@@ -565,16 +580,14 @@ export const BudgetView: React.FC = () => {
       XLSX.utils.book_append_sheet(wb, wsMember, `${m}對帳單`);
     });
 
-    // Add Summary Sheet last
     const wsSummary = XLSX.utils.json_to_sheet(individualBreakdown);
     XLSX.utils.book_append_sheet(wb, wsSummary, "個人結算匯總");
 
-    // Save File
-    XLSX.writeFile(wb, `${currentTrip.name}_團體分帳報告_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(wb, `${currentTrip.name}_團體分帳報告_${getLocalDateString()}.xlsx`);
   };
 
-  const exportPersonalToExcel = () => {
-    // 1. Prepare Detailed List
+  const exportPersonalToExcel = async () => {
+    const XLSX = await import('xlsx');
     const detailedData = [...memberExpenses].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()).map(e => ({
       '日期': e.date,
       '類別': e.category,
@@ -585,7 +598,6 @@ export const BudgetView: React.FC = () => {
       [`轉換金額(${currency})`]: Math.round(convert(e.amount, e.currency, currency))
     }));
 
-    // 2. Prepare Category Summary
     const categoryTotals: Record<string, number> = {};
     memberExpenses.forEach(e => {
       const val = convert(e.amount, e.currency, currency);
@@ -597,7 +609,6 @@ export const BudgetView: React.FC = () => {
       [`總支出(${currency})`]: Math.round(total)
     }));
 
-    // Create workbook
     const wb = XLSX.utils.book_new();
     const wsDetails = XLSX.utils.json_to_sheet(detailedData);
     const wsSummary = XLSX.utils.json_to_sheet(summaryData);
@@ -605,32 +616,22 @@ export const BudgetView: React.FC = () => {
     XLSX.utils.book_append_sheet(wb, wsDetails, "個人支出明細");
     XLSX.utils.book_append_sheet(wb, wsSummary, "支出類別明細");
 
-    XLSX.writeFile(wb, `${currentTrip.name}_個人支出_${currentMemberName}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(wb, `${currentTrip.name}_個人支出_${currentMemberName}_${getLocalDateString()}.xlsx`);
   };
 
-  const getAnalyticsData = () => {
+  const pieData = useMemo(() => {
     const categoryTotals: Record<string, number> = {};
     memberExpenses.forEach(e => {
       const amt = convert(e.amount, e.currency, currency);
       categoryTotals[e.category] = (categoryTotals[e.category] || 0) + amt;
     });
+    return Object.entries(categoryTotals).map(([name, value]) => ({ name, value }));
+  }, [memberExpenses, convert, currency]);
 
-    const pieData = Object.entries(categoryTotals).map(([name, value]) => ({ name, value }));
-    
-    // Daily trend
-    const dailyTotals: Record<string, number> = {};
-    memberExpenses.forEach(e => {
-      const amt = convert(e.amount, e.currency, currency);
-      dailyTotals[e.date] = (dailyTotals[e.date] || 0) + amt;
-    });
-    const barData = Object.entries(dailyTotals)
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([name, value]) => ({ name: stripYear(name), value }));
-
-    return { pieData, barData };
-  };
-
-  const { pieData, barData } = getAnalyticsData();
+  const totalPieValue = useMemo(
+    () => pieData.reduce((acc, curr) => acc + curr.value, 0),
+    [pieData]
+  );
 
   const CATEGORY_COLORS = [
     '#f59e0b', // food
@@ -644,10 +645,10 @@ export const BudgetView: React.FC = () => {
   return (
     <div className="p-6 pb-24 space-y-12">
       {/* Header */}
-      <div className="flex justify-between items-start mb-12">
+      <div className="flex justify-between items-start mb-12 gap-3">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
-            <JapaneseYen className="w-5 h-5 text-primary" />
+            <Wallet className="w-5 h-5 text-primary" />
             <h1 className="text-3xl font-black tracking-tighter uppercase text-zinc-800">
               支出管理
             </h1>
@@ -658,10 +659,29 @@ export const BudgetView: React.FC = () => {
           <div className="mt-3 flex items-center gap-2">
             <div className="h-px w-4 bg-rose-200" />
             <p className="text-sm font-serif font-bold text-rose-500 tracking-wider">
-              「日本是免稅，不是免費」
+              {currentTrip.id === 'jeju' ? '「濟州很好買，記帳不超支」' : '「日本是免稅，不是免費」'}
             </p>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setApiKeyInput(getStoredGeminiApiKey());
+            setApiKeyNotice('');
+            setShowApiKeyModal(true);
+          }}
+          className="flex items-center gap-1.5 px-3 py-2 bg-surface border border-border hover:border-primary text-[10px] font-black tracking-wider text-zinc-600 hover:text-primary transition-colors shrink-0"
+          title="設定個人 Gemini API Key（供 GitHub Pages 掃發票使用）"
+        >
+          <Key className="w-3.5 h-3.5" />
+          <span>AI 金鑰</span>
+          <span
+            className={cn(
+              "w-2 h-2 rounded-full",
+              hasLocalKey ? "bg-emerald-500" : "bg-zinc-300"
+            )}
+          />
+        </button>
       </div>
 
       {/* Tabs */}
@@ -702,13 +722,13 @@ export const BudgetView: React.FC = () => {
                       key={m}
                       onClick={() => setCurrentMember(i)}
                       style={{ 
-                        backgroundColor: currentMember === i ? MEMBER_COLORS[i] : undefined,
-                        borderColor: currentMember === i ? MEMBER_COLORS[i] : undefined,
-                        color: currentMember === i ? 'white' : undefined 
+                        backgroundColor: safeMemberIndex === i ? MEMBER_COLORS[i] : undefined,
+                        borderColor: safeMemberIndex === i ? MEMBER_COLORS[i] : undefined,
+                        color: safeMemberIndex === i ? 'white' : undefined 
                       }}
                       className={cn(
                         "flex-shrink-0 px-5 py-2 text-xs font-bold uppercase tracking-[0.2em] border transition-all flex items-center gap-2",
-                        currentMember !== i && "bg-surface border-border text-zinc-400"
+                        safeMemberIndex !== i && "bg-surface border-border text-zinc-400"
                       )}
                     >
                       {m}
@@ -942,13 +962,14 @@ export const BudgetView: React.FC = () => {
             <div className="space-y-8">
               <div className="flex justify-between items-center border-b border-border pb-4">
                 <div className="flex flex-col">
-                  <h3 className="text-lg font-black tracking-tighter uppercase text-zinc-800">{MEMBERS[currentMember]} 的帳本</h3>
+                  <h3 className="text-lg font-black tracking-tighter uppercase text-zinc-800">{currentMemberName} 的帳本</h3>
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-bold text-zinc-400 tracking-wider">
                       本頁面: {memberExpenses.length} 筆 / {currentTrip.name}總計: {tripExpenses.length} 筆
                     </span>
-                    {isMigrating && <Loader2 className="w-3 h-3 animate-spin text-primary" />}
-                    {!isMigrating && (
+                    {!isCloudConnected ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-primary" />
+                    ) : (
                       <span className="flex items-center gap-1 text-[8px] font-black text-emerald-600 uppercase tracking-widest bg-emerald-50 px-2 py-0.5">
                         <CheckCircle2 className="w-2.5 h-2.5" /> 雲端已連線
                       </span>
@@ -976,7 +997,7 @@ export const BudgetView: React.FC = () => {
                 <span className="text-xs font-bold uppercase tracking-[0.3em] mb-2 text-zinc-400">個人累計支出 // {currency}</span>
                 <div 
                   className="text-6xl font-black tracking-tighter"
-                  style={{ color: MEMBER_COLORS[currentMember] }}
+                  style={{ color: MEMBER_COLORS[safeMemberIndex] }}
                 >
                   {format(totalPersonal, currency)}
                 </div>
@@ -1007,10 +1028,10 @@ export const BudgetView: React.FC = () => {
                         <div className="flex flex-wrap justify-center gap-2">
                           {MEMBERS.map((m, idx) => {
                             const count = tripExpenses.filter(e => {
-                               const mId = typeof e.member === 'string' ? parseInt(e.member) : e.member;
+                               const mId = typeof e.member === 'string' ? parseInt(e.member, 10) : e.member;
                                return mId === idx;
                             }).length;
-                            if (count === 0 || idx === currentMember) return null;
+                            if (count === 0 || idx === safeMemberIndex) return null;
                             return (
                               <button 
                                 key={m}
@@ -1026,7 +1047,10 @@ export const BudgetView: React.FC = () => {
                     )}
                   </div>
                 ) : (
-                  memberExpenses.map((e, idx) => (
+                  memberExpenses.map((e, idx) => {
+                    const canMoveUp = idx > 0 && memberExpenses[idx - 1].date === e.date;
+                    const canMoveDown = idx < memberExpenses.length - 1 && memberExpenses[idx + 1].date === e.date;
+                    return (
                     <motion.div 
                       key={e.id}
                       layout
@@ -1037,14 +1061,16 @@ export const BudgetView: React.FC = () => {
                       <div className="flex flex-col gap-1 items-center justify-center border-r border-border/30 pr-3 mr-1">
                         <button 
                           onClick={() => moveMemberExpense(String(e.id), 'up')}
-                          disabled={idx === 0}
+                          disabled={!canMoveUp}
+                          title={canMoveUp ? '同日期內向上移動' : '僅可調整同日期內的順序'}
                           className="p-1 hover:text-primary text-zinc-400 disabled:opacity-10 transition-colors"
                         >
                           <ChevronUp className="w-5 h-5" />
                         </button>
                         <button 
                           onClick={() => moveMemberExpense(String(e.id), 'down')}
-                          disabled={idx === memberExpenses.length - 1}
+                          disabled={!canMoveDown}
+                          title={canMoveDown ? '同日期內向下移動' : '僅可調整同日期內的順序'}
                           className="p-1 hover:text-primary text-zinc-400 disabled:opacity-10 transition-colors"
                         >
                           <ChevronDown className="w-5 h-5" />
@@ -1150,7 +1176,8 @@ export const BudgetView: React.FC = () => {
                           </button>
                         </div>
                     </motion.div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -1187,12 +1214,38 @@ export const BudgetView: React.FC = () => {
 
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-4">
-                  <input id="splitName" type="text" placeholder="活動名稱" className="bg-surface border border-border px-4 py-4 text-sm font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800 placeholder:text-zinc-300" />
-                  <input id="splitDate" type="date" defaultValue={new Date().toISOString().split('T')[0]} className="bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest text-zinc-800 outline-none focus:border-primary" />
+                  <input
+                    id="splitName"
+                    type="text"
+                    value={splitForm.name}
+                    onChange={(e) => setSplitForm(prev => ({ ...prev, name: e.target.value }))}
+                    placeholder="活動名稱"
+                    className="bg-surface border border-border px-4 py-4 text-sm font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800 placeholder:text-zinc-300"
+                  />
+                  <input
+                    id="splitDate"
+                    type="date"
+                    value={splitForm.date}
+                    onChange={(e) => setSplitForm(prev => ({ ...prev, date: e.target.value }))}
+                    className="bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest text-zinc-800 outline-none focus:border-primary"
+                  />
                 </div>
                 <div className="grid grid-cols-2 gap-4">
-                  <input id="splitAmount" type="number" inputMode="decimal" placeholder="總費用" className="bg-surface border border-border px-4 py-4 text-sm font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800 placeholder:text-zinc-300" />
-                  <select id="splitCurrency" defaultValue={currentTrip.currency} className="bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest text-zinc-800 outline-none focus:border-primary">
+                  <input
+                    id="splitAmount"
+                    type="number"
+                    inputMode="decimal"
+                    value={splitForm.amount}
+                    onChange={(e) => setSplitForm(prev => ({ ...prev, amount: e.target.value }))}
+                    placeholder="總費用"
+                    className="bg-surface border border-border px-4 py-4 text-sm font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800 placeholder:text-zinc-300"
+                  />
+                  <select
+                    id="splitCurrency"
+                    value={splitForm.currency}
+                    onChange={(e) => setSplitForm(prev => ({ ...prev, currency: e.target.value as CurrencyType }))}
+                    className="bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest text-zinc-800 outline-none focus:border-primary"
+                  >
                     <option value={currentTrip.currency}>{currentTrip.currency} {currentTrip.currencySymbol}</option>
                     <option value="TWD">TWD $</option>
                   </select>
@@ -1200,7 +1253,12 @@ export const BudgetView: React.FC = () => {
                 
                 <div className="space-y-3">
                   <label className="text-xs font-black tracking-[0.2em] uppercase text-zinc-400 border-l-2 border-primary pl-3">付款人</label>
-                  <select id="splitPayer" className="w-full bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800">
+                  <select
+                    id="splitPayer"
+                    value={splitForm.payer}
+                    onChange={(e) => setSplitForm(prev => ({ ...prev, payer: e.target.value }))}
+                    className="w-full bg-surface border border-border px-4 py-4 text-xs font-black uppercase tracking-widest outline-none focus:border-primary text-zinc-800"
+                  >
                     {MEMBERS.map(m => <option key={m} value={m}>{m}</option>)}
                   </select>
                 </div>
@@ -1272,10 +1330,10 @@ export const BudgetView: React.FC = () => {
                 const currentBalances = MEMBERS.reduce((acc, m) => {
                   let bal = 0;
                   tripSplitExpenses.forEach(se => {
+                    const count = se.participants?.length || 0;
                     const disp = convert(se.amount, se.currency, currency);
-                    const per = disp / se.participants.length;
                     if (se.payer === m) bal += disp;
-                    if (se.participants.includes(m)) bal -= per;
+                    if (count > 0 && se.participants.includes(m)) bal -= disp / count;
                   });
                   acc[m] = bal;
                   return acc;
@@ -1311,10 +1369,10 @@ export const BudgetView: React.FC = () => {
                   let paid = 0;
                   let share = 0;
                   tripSplitExpenses.forEach(se => {
+                    const count = se.participants?.length || 0;
                     const disp = convert(se.amount, se.currency, currency);
-                    const per = disp / se.participants.length;
                     if (se.payer === m) paid += disp;
-                    if (se.participants.includes(m)) share += per;
+                    if (count > 0 && se.participants.includes(m)) share += disp / count;
                   });
                   acc[m] = { paid, share };
                   return acc;
@@ -1431,20 +1489,12 @@ export const BudgetView: React.FC = () => {
 
               {/* Transactions */}
               <div className="flex flex-col">
-                <div className="text-[10px] font-bold text-zinc-400 tracking-wider mb-2">使用上下按鈕可調整順序</div>
+                <div className="text-[10px] font-bold text-zinc-400 tracking-wider mb-2">同日期項目可使用上下按鈕調整順序</div>
                 <div className="space-y-px bg-border border border-border shadow-sm">
-                  {[...tripSplitExpenses].sort((a, b) => {
-                    // Primary sort by date (Newest first)
-                    const dateA = a.date ? new Date(a.date).getTime() : 0;
-                    const dateB = b.date ? new Date(b.date).getTime() : 0;
-                    const timeA = isNaN(dateA) ? 0 : dateA;
-                    const timeB = isNaN(dateB) ? 0 : dateB;
-                    if (timeB !== timeA) return timeB - timeA;
-                    // Secondary sort by order
-                    const orderA = a.order ?? 0;
-                    const orderB = b.order ?? 0;
-                    return orderB - orderA;
-                  }).map((se, idx, arr) => (
+                  {sortedSplitExpenses.map((se, idx, arr) => {
+                    const canMoveUp = idx > 0 && arr[idx - 1].date === se.date;
+                    const canMoveDown = idx < arr.length - 1 && arr[idx + 1].date === se.date;
+                    return (
                     <motion.div 
                       key={se.id} 
                       layout
@@ -1456,14 +1506,16 @@ export const BudgetView: React.FC = () => {
                         <div className="flex flex-col gap-1 items-center justify-center border-r border-border/30 pr-4 mr-2">
                           <button 
                             onClick={() => moveSplitExpense(String(se.id), 'up')}
-                            disabled={idx === 0}
+                            disabled={!canMoveUp}
+                            title={canMoveUp ? '同日期內向上移動' : '僅可調整同日期內的順序'}
                             className="p-1 hover:text-emerald-600 text-zinc-400 disabled:opacity-10 transition-colors"
                           >
                             <ChevronUp className="w-5 h-5" />
                           </button>
                           <button 
                             onClick={() => moveSplitExpense(String(se.id), 'down')}
-                            disabled={idx === arr.length - 1}
+                            disabled={!canMoveDown}
+                            title={canMoveDown ? '同日期內向下移動' : '僅可調整同日期內的順序'}
                             className="p-1 hover:text-emerald-600 text-zinc-400 disabled:opacity-10 transition-colors"
                           >
                             <ChevronDown className="w-5 h-5" />
@@ -1490,14 +1542,15 @@ export const BudgetView: React.FC = () => {
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-2 pl-8">
-                        {se.participants.map(p => (
+                        {(se.participants || []).map(p => (
                           <span key={p} className="text-[10px] font-black uppercase tracking-widest px-2 py-0.5 border border-border text-zinc-400">
                             {p}
                           </span>
                         ))}
                       </div>
                     </motion.div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1526,7 +1579,7 @@ export const BudgetView: React.FC = () => {
               <div className="flex justify-between items-start mb-8">
                 <div className="space-y-1">
                   <h2 className="text-2xl font-black uppercase tracking-tighter text-zinc-800">消費分析</h2>
-                  <p className="text-[10px] font-bold text-zinc-400 tracking-[0.2em] uppercase">{MEMBERS[currentMember]} // {currency}</p>
+                  <p className="text-[10px] font-bold text-zinc-400 tracking-[0.2em] uppercase">{currentMemberName} // {currency}</p>
                 </div>
                 <button onClick={() => setShowAnalytics(false)} className="p-2 hover:bg-zinc-100 transition-colors">
                   <X className="w-6 h-6 text-zinc-400" />
@@ -1538,8 +1591,7 @@ export const BudgetView: React.FC = () => {
                   <div className="space-y-4">
                     {pieData.length > 0 ? (
                       pieData.map((item, idx) => {
-                        const totalValue = pieData.reduce((acc, curr) => acc + curr.value, 0);
-                        const percentage = ((item.value / totalValue) * 100).toFixed(1);
+                        const percentage = totalPieValue > 0 ? ((item.value / totalPieValue) * 100).toFixed(1) : '0.0';
                         return (
                           <div key={item.name} className="flex flex-col gap-2">
                             <div className="flex justify-between items-center">
@@ -1575,6 +1627,102 @@ export const BudgetView: React.FC = () => {
               >
                 關閉分析
               </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Gemini API Key Settings Modal (stored locally on this device only) */}
+      <AnimatePresence>
+        {showApiKeyModal && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowApiKeyModal(false)}
+              className="absolute inset-0"
+            />
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 12 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 12 }}
+              className="bg-white w-full max-w-md p-6 border-2 border-zinc-900 shadow-2xl relative z-10 space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
+                <div className="flex items-center gap-2 text-primary">
+                  <Key className="w-5 h-5" />
+                  <h3 className="font-black text-lg text-zinc-900 tracking-tight">Gemini AI 金鑰設定</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowApiKeyModal(false)}
+                  className="p-1 text-zinc-400 hover:text-zinc-700"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {apiKeyNotice && (
+                <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold leading-relaxed">
+                  {apiKeyNotice}
+                </div>
+              )}
+
+              <p className="text-xs text-zinc-600 font-medium leading-relaxed">
+                在 GitHub Pages 靜態網頁使用「拍照掃發票」或「即時 AI 景點導覽」時，需填入你個人的 Gemini API Key。金鑰<b>只會儲存在這支手機的瀏覽器中</b>，不會上傳到 GitHub 或資料庫。
+              </p>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-zinc-400 block">
+                  Gemini API Key
+                </label>
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="AIzaSy..."
+                  autoComplete="off"
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-zinc-300 focus:outline-none focus:border-primary"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoredGeminiApiKey(apiKeyInput);
+                    setHasLocalKey(Boolean(apiKeyInput.trim()));
+                    setApiKeyNotice('');
+                    setShowApiKeyModal(false);
+                  }}
+                  className="w-full bg-primary text-white py-3 text-xs font-black uppercase tracking-wider hover:opacity-90 transition-all shadow"
+                >
+                  儲存金鑰
+                </button>
+                {hasLocalKey && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStoredGeminiApiKey('');
+                      setApiKeyInput('');
+                      setHasLocalKey(false);
+                      setApiKeyNotice('');
+                    }}
+                    className="w-full py-2 text-xs font-bold text-zinc-500 hover:text-rose-600 border border-zinc-200 hover:border-rose-200 transition-colors"
+                  >
+                    清除本機金鑰
+                  </button>
+                )}
+                <a
+                  href="https://aistudio.google.com/app/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full text-center text-xs font-semibold text-rose-500 hover:underline py-2"
+                >
+                  👉 前往 Google AI Studio 免費取得 Gemini API Key
+                </a>
+              </div>
             </motion.div>
           </div>
         )}

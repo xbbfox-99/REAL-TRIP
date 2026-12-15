@@ -7,7 +7,7 @@ import {
 import { useTrip } from '../context/TripContext';
 import { cn } from '../lib/utils';
 import { Tag as TagType, ItineraryItem } from '../types';
-import { subscribeTripNotes, saveItineraryNote, deleteItineraryNote, ItineraryNote } from '../services/notesService';
+import { subscribeTripNotes, saveItineraryNote, deleteItineraryNote, findItemNote, ItineraryNote } from '../services/notesService';
 import { NoteModal } from './NoteModal';
 import { AddItineraryModal } from './AddItineraryModal';
 import { EditItineraryModal } from './EditItineraryModal';
@@ -16,9 +16,11 @@ interface ItineraryViewProps {
   onOpenGuide: (title: string, query: string) => void;
 }
 
+const WEATHER_CACHE_TTL_MS = 10 * 60 * 1000;
+const weatherCache = new Map<string, { data: any; timestamp: number }>();
+
 export const ItineraryView: React.FC<ItineraryViewProps> = ({ onOpenGuide }) => {
   const { 
-    currentTripId, 
     currentTrip, 
     addItineraryItem, 
     updateItineraryItem,
@@ -75,26 +77,44 @@ export const ItineraryView: React.FC<ItineraryViewProps> = ({ onOpenGuide }) => 
 
   useEffect(() => {
     if (!dayData) return;
+    const cacheKey = `${dayData.lat},${dayData.lon}`;
+    const cached = weatherCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < WEATHER_CACHE_TTL_MS) {
+      setWeather(cached.data);
+      setWeatherLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
     async function fetchWeather() {
       setWeatherLoading(true);
       try {
-        const url = `https://api.open-meteo.com/v1/forecast?latitude=${dayData.lat}&longitude=${dayData.lon}&current=temperature_2m,weathercode,relative_humidity_2m,wind_speed_10m&timezone=Asia/Tokyo&forecast_days=1`;
-        const res = await fetch(url);
+        const url = `https://api.open-meteo.com/v1/forecast?latitude=${dayData.lat}&longitude=${dayData.lon}&current=temperature_2m,weathercode,relative_humidity_2m,wind_speed_10m&timezone=auto&forecast_days=1`;
+        const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
         const data = await res.json();
-        setWeather(data.current);
+        if (!controller.signal.aborted) {
+          weatherCache.set(cacheKey, { data: data.current, timestamp: Date.now() });
+          setWeather(data.current);
+        }
       } catch (e: any) {
+        if (e?.name === 'AbortError') return;
         if (e.message && e.message.includes('Failed to fetch')) {
           console.warn("Weather fetch failed (likely transient network issue)");
         } else {
           console.error("Weather fetch Error:", e);
         }
-        setWeather(null);
+        if (!controller.signal.aborted) {
+          setWeather(null);
+        }
       } finally {
-        setWeatherLoading(false);
+        if (!controller.signal.aborted) {
+          setWeatherLoading(false);
+        }
       }
     }
     fetchWeather();
+    return () => controller.abort();
   }, [currentDay, dayData?.lat, dayData?.lon, currentTrip.id]);
 
   const weatherCodeInfo = (code: number) => {
@@ -120,20 +140,25 @@ export const ItineraryView: React.FC<ItineraryViewProps> = ({ onOpenGuide }) => 
     setNoteModalState(prev => ({ ...prev, isOpen: false }));
   };
 
+  const currentSelectedNoteObj = noteModalState.item
+    ? findItemNote(notes, currentTrip.id, noteModalState.dayIndex, noteModalState.item, noteModalState.itemIndex)
+    : undefined;
+
   const handleSaveNote = async (text: string) => {
     if (!noteModalState.item) return;
     await saveItineraryNote(
       currentTrip.id,
       noteModalState.dayIndex,
       noteModalState.itemIndex,
-      noteModalState.item.title,
-      text
+      noteModalState.item,
+      text,
+      currentSelectedNoteObj?.id
     );
   };
 
   const handleDeleteNote = async () => {
-    const noteId = `${currentTrip.id}_d${noteModalState.dayIndex}_i${noteModalState.itemIndex}`;
-    await deleteItineraryNote(noteId);
+    if (!currentSelectedNoteObj) return;
+    await deleteItineraryNote(currentSelectedNoteObj.id);
   };
 
   const handleAddItem = (newItem: ItineraryItem) => {
@@ -174,8 +199,7 @@ export const ItineraryView: React.FC<ItineraryViewProps> = ({ onOpenGuide }) => 
 
   if (!dayData) return null;
 
-  const currentSelectedNoteKey = `${currentTrip.id}_d${noteModalState.dayIndex}_i${noteModalState.itemIndex}`;
-  const currentSelectedNote = notes[currentSelectedNoteKey]?.note || '';
+  const currentSelectedNote = currentSelectedNoteObj?.note || '';
 
   return (
     <div className="p-6 pb-24 space-y-8">
@@ -293,12 +317,15 @@ export const ItineraryView: React.FC<ItineraryViewProps> = ({ onOpenGuide }) => 
               className="space-y-10"
             >
               {dayData.items.map((item, idx) => {
-                const noteId = `${currentTrip.id}_d${currentDay}_i${idx}`;
-                const itemNote = notes[noteId];
+                const itemNote = findItemNote(notes, currentTrip.id, currentDay, item, idx);
+                const occurrence = dayData.items
+                  .slice(0, idx)
+                  .filter(prev => prev.title === item.title && (prev.time || '') === (item.time || '')).length;
+                const stableKey = item.id || `${currentTrip.id}-${currentDay}-${item.title}-${item.time || ''}-${occurrence}`;
 
                 return (
                   <TimelineItem 
-                    key={`${currentTrip.id}-${currentDay}-${idx}-${item.title}`} 
+                    key={stableKey} 
                     item={item} 
                     idx={idx}
                     totalItems={dayData.items.length}
