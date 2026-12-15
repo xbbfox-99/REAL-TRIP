@@ -19,36 +19,55 @@ export const GuideModal: React.FC<GuideModalProps> = ({ isOpen, onClose, title, 
   const [retryTrigger, setRetryTrigger] = useState(0);
 
   useEffect(() => {
-    let isMounted = true;
-    if (isOpen && query) {
-      const cached = getPreGeneratedGuide(title, query);
-      if (cached) {
-        setContent(cached);
-        setLoading(false);
-        setError(false);
-        return;
-      }
+    if (!isOpen || !query) return;
 
+    const controller = new AbortController();
+    let isMounted = true;
+
+    async function loadGuide() {
       setContent('');
       setLoading(true);
       setError(false);
-      
-      getDestinationGuideStream(title, query, (chunk) => {
-        if (isMounted) {
-          setContent(prev => prev + chunk);
+
+      try {
+        const cached = await getPreGeneratedGuide(title, query);
+        if (!isMounted || controller.signal.aborted) return;
+
+        if (cached) {
+          setContent(cached);
+          setLoading(false);
+          return;
+        }
+
+        await getDestinationGuideStream(
+          title,
+          query,
+          (chunk) => {
+            if (isMounted && !controller.signal.aborted) {
+              setContent(prev => prev + chunk);
+            }
+          },
+          controller.signal
+        );
+
+        if (isMounted && !controller.signal.aborted) {
           setLoading(false);
         }
-      }).catch(err => {
+      } catch (err) {
+        if (controller.signal.aborted) return;
         console.error(err);
         if (isMounted) {
           setLoading(false);
           setError(true);
         }
-      });
+      }
     }
-    
+
+    loadGuide();
+
     return () => {
       isMounted = false;
+      controller.abort();
     };
   }, [isOpen, query, title, retryTrigger]);
 
@@ -79,7 +98,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ isOpen, onClose, title, 
                   <Sparkles className="w-2.5 h-2.5" />
                   Gemini 智慧 // 指南
                 </span>
-                <h2 className="text-2xl font-bold text-primary tracking-tight uppercase leading-none">{title}</h2>
+                <h2 className="text-2xl font-bold text-primary tracking-tight leading-none">{title}</h2>
               </div>
               <button 
                 onClick={onClose} 
@@ -112,15 +131,15 @@ export const GuideModal: React.FC<GuideModalProps> = ({ isOpen, onClose, title, 
                 </div>
               )}
 
-              {(content || (loading && content)) && (
+              {content && (
                 <div className="space-y-12">
                   {/* Banner */}
                   <div className="h-1 bg-primary w-32" />
 
                   <div className="prose prose-zinc max-w-none">
-                    <div className="markdown-body text-zinc-600 font-medium leading-relaxed tracking-tight uppercase text-sm">
+                    <div className="markdown-body text-zinc-600 font-medium leading-relaxed tracking-tight text-sm">
                       <ReactMarkdown>{content}</ReactMarkdown>
-                      {loading && content && (
+                      {loading && (
                         <span className="inline-block w-2 h-4 bg-primary/40 animate-pulse ml-1 align-middle" />
                       )}
                     </div>

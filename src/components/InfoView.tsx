@@ -16,7 +16,9 @@ import {
   updateDoc,
   arrayUnion,
   arrayRemove,
-  getDoc
+  getDoc,
+  increment,
+  limit
 } from 'firebase/firestore';
 
 enum OperationType {
@@ -288,7 +290,7 @@ export const InfoView: React.FC = () => {
                 <div className="w-12 h-0.5 bg-border" />
                 旅伴自由上傳
               </div>
-              <UserPhotoGrid themeColor={currentTrip.themeColor} />
+              <UserPhotoGrid tripId={currentTrip.id} themeColor={currentTrip.themeColor} />
             </section>
           </div>
         )}
@@ -330,7 +332,7 @@ const ChecklistView: React.FC<{
 }> = ({ type, tripId, title, icon, themeColor }) => {
   const [checklist, setChecklist] = useState<any>(null);
   const [newItemText, setNewItemText] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>(type === 'packing' ? '隨身行李' : '藥品');
+  const [selectedCategory, setSelectedCategory] = useState<string>(type === 'packing' ? '隨身行李' : '伴手禮');
   const [loading, setLoading] = useState(true);
 
   const packingCategories = ['隨身行李', '後背包', '托運行李'];
@@ -395,45 +397,62 @@ const ChecklistView: React.FC<{
 
   useEffect(() => {
     setLoading(true);
-    // Listen to docId
     const docRef = doc(db, 'checklists', docId);
-    const unsubscribe = onSnapshot(docRef, async (snap) => {
-      if (!snap.exists()) {
-        // If osaka and legacy doc exists, check for `${type}_main`
-        if (tripId === 'osaka') {
-          const legacySnap = await getDoc(doc(db, 'checklists', `${type}_main`));
-          if (legacySnap.exists()) {
-            setChecklist({ id: docId, ...legacySnap.data() });
-            setLoading(false);
-            return;
+    const unsubscribe = onSnapshot(
+      docRef,
+      async (snap) => {
+        try {
+          if (!snap.exists()) {
+            // If osaka and legacy doc exists, migrate it into `${docId}` so subsequent updateDoc calls succeed
+            if (tripId === 'osaka') {
+              const legacySnap = await getDoc(doc(db, 'checklists', `${type}_main`));
+              if (legacySnap.exists()) {
+                const legacyData = legacySnap.data();
+                const migratedDoc = {
+                  id: docId,
+                  type,
+                  items: Array.isArray(legacyData.items) ? legacyData.items : [],
+                  updatedAt: serverTimestamp()
+                };
+                await setDoc(docRef, migratedDoc);
+                setChecklist({ id: docId, type, items: migratedDoc.items });
+                setLoading(false);
+                return;
+              }
+            }
+
+            // Initialize with default items
+            const defaults = (defaultItemsByTrip[tripId] && defaultItemsByTrip[tripId][type])
+              || defaultItemsByTrip.osaka[type];
+
+            const initialItems = defaults.map((item, idx) => ({
+              id: `item_${Date.now()}_${idx}`,
+              text: item.text,
+              completed: false,
+              category: item.category
+            }));
+
+            await setDoc(docRef, {
+              id: docId,
+              type,
+              items: initialItems,
+              updatedAt: serverTimestamp()
+            });
+            setChecklist({ id: docId, type, items: initialItems });
+          } else {
+            setChecklist(snap.data());
           }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `checklists/${docId}`);
+        } finally {
+          setLoading(false);
         }
-        
-        // Initialize with default items
-        const defaults = (defaultItemsByTrip[tripId] && defaultItemsByTrip[tripId][type]) 
-          || defaultItemsByTrip.osaka[type];
-        
-        const initialItems = defaults.map((item, idx) => ({
-          id: `item_${Date.now()}_${idx}`,
-          text: item.text,
-          completed: false,
-          category: item.category
-        }));
-
-        const newDocData = {
-          id: docId,
-          type,
-          items: initialItems,
-          updatedAt: serverTimestamp()
-        };
-
-        await setDoc(docRef, newDocData);
-        setChecklist(newDocData);
-      } else {
-        setChecklist(snap.data());
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, `checklists/${docId}`);
+        setLoading(false);
       }
-      setLoading(false);
-    });
+    );
 
     return () => unsubscribe();
   }, [tripId, type, docId]);
@@ -836,20 +855,25 @@ const EmergencyCard: React.FC<any> = ({ label, number, className, themeColor }) 
   </div>
 );
 
-const UserPhotoGrid: React.FC<{ themeColor: string }> = ({ themeColor }) => {
+const UserPhotoGrid: React.FC<{ tripId: string; themeColor: string }> = ({ tripId, themeColor }) => {
   const [photos, setPhotos] = useState<Record<number, any>>({});
   const [loading, setLoading] = useState<Record<number, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const path = 'userPhotos';
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'));
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(40));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const data: Record<number, any> = {};
       snapshot.forEach((document) => {
         const photo = document.data();
-        if (photo.slotIndex !== undefined && !data[photo.slotIndex]) {
-          data[photo.slotIndex] = { id: document.id, ...photo };
+        const docId = document.id;
+        // Scope photos per trip without adding extra fields (preserves existing firestore.rules <= 10 keys)
+        const belongsToTrip =
+          docId.startsWith(`${tripId}_slot_`) ||
+          (tripId === 'osaka' && docId.startsWith('slot_'));
+        if (belongsToTrip && photo.slotIndex !== undefined && !data[photo.slotIndex]) {
+          data[photo.slotIndex] = { id: docId, ...photo };
         }
       });
       setPhotos(data);
@@ -859,19 +883,27 @@ const UserPhotoGrid: React.FC<{ themeColor: string }> = ({ themeColor }) => {
       handleFirestoreError(err, OperationType.LIST, path);
     });
     return () => unsubscribe();
-  }, []);
+  }, [tripId]);
 
   const handleUpload = async (slotIndex: number, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const previousPhotoId = photos[slotIndex]?.id;
     setLoading(prev => ({ ...prev, [slotIndex]: true }));
+    setError(null);
 
     try {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('讀取圖片失敗'));
+        reader.readAsDataURL(file);
+      });
+
+      const base64 = await new Promise<string>((resolve, reject) => {
         const img = new Image();
-        img.onload = async () => {
+        img.onload = () => {
           const canvas = document.createElement('canvas');
           const MAX_WIDTH = 800;
           const MAX_HEIGHT = 800;
@@ -880,12 +912,12 @@ const UserPhotoGrid: React.FC<{ themeColor: string }> = ({ themeColor }) => {
 
           if (width > height) {
             if (width > MAX_WIDTH) {
-              height *= MAX_WIDTH / width;
+              height = Math.round((height * MAX_WIDTH) / width);
               width = MAX_WIDTH;
             }
           } else {
             if (height > MAX_HEIGHT) {
-              width *= MAX_HEIGHT / height;
+              width = Math.round((width * MAX_HEIGHT) / height);
               height = MAX_HEIGHT;
             }
           }
@@ -894,39 +926,42 @@ const UserPhotoGrid: React.FC<{ themeColor: string }> = ({ themeColor }) => {
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           ctx?.drawImage(img, 0, 0, width, height);
-          
-          const base64 = canvas.toDataURL('image/jpeg', 0.7);
-
-          const photoId = `slot_${slotIndex}_${Date.now()}`;
-          const path = `userPhotos/${photoId}`;
-          try {
-            await setDoc(doc(db, 'userPhotos', photoId), {
-              id: photoId,
-              url: base64,
-              slotIndex,
-              userId: auth.currentUser?.uid || 'anon',
-              userName: auth.currentUser?.displayName || '旅客',
-              likes: [],
-              dislikes: [],
-              likesCount: 0,
-              dislikesCount: 0,
-              createdAt: serverTimestamp()
-            });
-          } catch (error) {
-            handleFirestoreError(error, OperationType.WRITE, path);
-          }
-          setLoading(prev => ({ ...prev, [slotIndex]: false }));
+          resolve(canvas.toDataURL('image/jpeg', 0.7));
         };
-        img.src = event.target?.result as string;
-      };
-      reader.readAsDataURL(file);
-    } catch (error) {
-      console.error("Upload failed", error);
+        img.onerror = () => reject(new Error('不支援的圖片格式，請改選 JPG 或 PNG'));
+        img.src = dataUrl;
+      });
+
+      const photoId = `${tripId}_slot_${slotIndex}_${Date.now()}`;
+      const path = `userPhotos/${photoId}`;
+      await setDoc(doc(db, 'userPhotos', photoId), {
+        id: photoId,
+        url: base64,
+        slotIndex,
+        userId: auth.currentUser?.uid || 'anon',
+        userName: auth.currentUser?.displayName || '旅客',
+        likes: [],
+        dislikes: [],
+        likesCount: 0,
+        dislikesCount: 0,
+        createdAt: serverTimestamp()
+      });
+
+      // Clean up replaced photo in the same slot so stale 1MB docs don't accumulate
+      if (previousPhotoId && previousPhotoId !== photoId) {
+        deleteDoc(doc(db, 'userPhotos', previousPhotoId)).catch(() => {});
+      }
+    } catch (err: any) {
+      console.error("Upload failed", err);
+      setError(err?.message || "圖片上傳失敗，請重試。");
+      handleFirestoreError(err, OperationType.WRITE, `userPhotos/${tripId}_slot_${slotIndex}`);
+    } finally {
       setLoading(prev => ({ ...prev, [slotIndex]: false }));
+      e.target.value = '';
     }
   };
 
-  const handleDelete = async (slotIndex: number, photoId: string) => {
+  const handleDelete = async (_slotIndex: number, photoId: string) => {
     const path = `userPhotos/${photoId}`;
     try {
       await deleteDoc(doc(db, 'userPhotos', photoId));
@@ -954,17 +989,17 @@ const UserPhotoGrid: React.FC<{ themeColor: string }> = ({ themeColor }) => {
       if (hasCurrentReaction) {
         await updateDoc(docRef, { 
           [type]: arrayRemove(userId),
-          [countField]: (photo[countField] || 1) - 1
+          [countField]: increment(-1)
         });
       } else {
         const updateData: any = {
           [type]: arrayUnion(userId),
-          [countField]: (photo[countField] || 0) + 1
+          [countField]: increment(1)
         };
 
         if (hasOppositeReaction) {
           updateData[oppositeType] = arrayRemove(userId);
-          updateData[oppositeCountField] = (photo[oppositeCountField] || 1) - 1;
+          updateData[oppositeCountField] = increment(-1);
         }
 
         await updateDoc(docRef, updateData);

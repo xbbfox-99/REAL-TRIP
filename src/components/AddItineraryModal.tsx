@@ -43,14 +43,13 @@ export const AddItineraryModal: React.FC<AddItineraryModalProps> = ({
   const [map, setMap] = useState('');
   const [tagText, setTagText] = useState('');
 
-  if (!isOpen) return null;
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
 
     // Build clean item object WITHOUT undefined properties
     const newItem: ItineraryItem = {
+      id: `item_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       title: title.trim(),
       type,
       icon: icon || '📍',
@@ -79,6 +78,7 @@ export const AddItineraryModal: React.FC<AddItineraryModalProps> = ({
 
   return (
     <AnimatePresence>
+      {isOpen && (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
         <motion.div
           initial={{ opacity: 0 }}
@@ -265,6 +265,7 @@ export const AddItineraryModal: React.FC<AddItineraryModalProps> = ({
           </div>
         </motion.div>
       </div>
+      )}
     </AnimatePresence>
   );
 };

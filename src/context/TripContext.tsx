@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { collection, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { TripConfig, Day, ItineraryItem } from '../types';
@@ -19,10 +19,12 @@ interface TripContextType {
 const TripContext = createContext<TripContextType | undefined>(undefined);
 
 const LOCAL_STORAGE_CUSTOM_DAYS = 'trip_custom_days_v2';
+const ALL_TRIPS_LIST = Object.values(TRIPS);
 
 export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentTripId, setCurrentTripId] = useState<string>(() => {
-    return localStorage.getItem('active_trip_id') || 'jeju';
+    const saved = localStorage.getItem('active_trip_id');
+    return saved && TRIPS[saved] ? saved : 'jeju';
   });
 
   const [customDaysMap, setCustomDaysMap] = useState<Record<string, Day[]>>(() => {
@@ -36,6 +38,9 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     return {};
   });
+
+  const customDaysMapRef = useRef(customDaysMap);
+  customDaysMapRef.current = customDaysMap;
 
   // 1. Subscribe to Firestore real-time itinerary updates for multi-device sync
   useEffect(() => {
@@ -70,74 +75,72 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [customDaysMap]);
 
-  // Helper to update state and sync directly to Firestore
-  const updateDaysForTrip = (tripId: string, mutator: (days: Day[]) => Day[]) => {
-    setCustomDaysMap((prev) => {
-      const targetBaseTrip = TRIPS[tripId] || TRIPS.osaka;
-      const baseDays = prev[tripId] ? prev[tripId] : targetBaseTrip.days;
-      
-      // Deep copy to prevent accidental mutation of previous state
-      const nextDays: Day[] = JSON.parse(JSON.stringify(baseDays));
-      const updatedDays = mutator(nextDays);
+  // Helper to update state cleanly (pure updater) and sync to Firestore outside the updater
+  const updateDaysForTrip = useCallback((tripId: string, mutator: (days: Day[]) => Day[]) => {
+    const targetBaseTrip = TRIPS[tripId] || TRIPS.osaka;
+    const baseDays = customDaysMapRef.current[tripId] || targetBaseTrip.days;
 
-      // Immediately sync to Firestore
-      setDoc(doc(db, 'itineraries', tripId), {
-        days: updatedDays,
-        updatedAt: new Date().toISOString()
-      }, { merge: true }).catch((err) => {
-        console.error("Failed to sync trip days to Firestore:", err);
-      });
+    // Deep copy to prevent accidental mutation of previous state
+    const nextDays: Day[] = JSON.parse(JSON.stringify(baseDays));
+    const updatedDays = mutator(nextDays);
 
-      return {
-        ...prev,
-        [tripId]: updatedDays
-      };
+    setCustomDaysMap((prev) => ({
+      ...prev,
+      [tripId]: updatedDays
+    }));
+
+    // Sync to Firestore outside the React state updater to avoid duplicate writes in StrictMode
+    setDoc(doc(db, 'itineraries', tripId), {
+      days: updatedDays,
+      updatedAt: new Date().toISOString()
+    }, { merge: true }).catch((err) => {
+      console.error("Failed to sync trip days to Firestore:", err);
     });
-  };
+  }, []);
 
-  const baseTrip = TRIPS[currentTripId] || TRIPS.osaka;
-  
-  // Computed trip with custom days if available
-  const trip: TripConfig = {
-    ...baseTrip,
-    days: customDaysMap[currentTripId] || baseTrip.days
-  };
+  const trip: TripConfig = useMemo(() => {
+    const baseTrip = TRIPS[currentTripId] || TRIPS.osaka;
+    return {
+      ...baseTrip,
+      days: customDaysMap[currentTripId] || baseTrip.days
+    };
+  }, [currentTripId, customDaysMap]);
 
-  const setTripId = (id: string) => {
+  const setTripId = useCallback((id: string) => {
     if (TRIPS[id]) {
       setCurrentTripId(id);
       localStorage.setItem('active_trip_id', id);
     }
-  };
+  }, []);
 
-  const addItineraryItem = (tripId: string, dayIndex: number, newItem: ItineraryItem) => {
+  const addItineraryItem = useCallback((tripId: string, dayIndex: number, newItem: ItineraryItem) => {
     updateDaysForTrip(tripId, (days) => {
       if (days[dayIndex]) {
         days[dayIndex].items.push(newItem);
       }
       return days;
     });
-  };
+  }, [updateDaysForTrip]);
 
-  const updateItineraryItem = (tripId: string, dayIndex: number, itemIndex: number, updatedItem: ItineraryItem) => {
+  const updateItineraryItem = useCallback((tripId: string, dayIndex: number, itemIndex: number, updatedItem: ItineraryItem) => {
     updateDaysForTrip(tripId, (days) => {
       if (days[dayIndex] && days[dayIndex].items[itemIndex]) {
         days[dayIndex].items[itemIndex] = updatedItem;
       }
       return days;
     });
-  };
+  }, [updateDaysForTrip]);
 
-  const deleteItineraryItem = (tripId: string, dayIndex: number, itemIndex: number) => {
+  const deleteItineraryItem = useCallback((tripId: string, dayIndex: number, itemIndex: number) => {
     updateDaysForTrip(tripId, (days) => {
       if (days[dayIndex]) {
         days[dayIndex].items = days[dayIndex].items.filter((_, idx) => idx !== itemIndex);
       }
       return days;
     });
-  };
+  }, [updateDaysForTrip]);
 
-  const moveItineraryItem = (tripId: string, dayIndex: number, itemIndex: number, direction: 'up' | 'down') => {
+  const moveItineraryItem = useCallback((tripId: string, dayIndex: number, itemIndex: number, direction: 'up' | 'down') => {
     updateDaysForTrip(tripId, (days) => {
       if (days[dayIndex]) {
         const items = days[dayIndex].items;
@@ -150,9 +153,9 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return days;
     });
-  };
+  }, [updateDaysForTrip]);
 
-  const resetItineraryDay = (tripId: string, dayIndex: number) => {
+  const resetItineraryDay = useCallback((tripId: string, dayIndex: number) => {
     updateDaysForTrip(tripId, (days) => {
       const targetBaseTrip = TRIPS[tripId] || TRIPS.osaka;
       if (days[dayIndex] && targetBaseTrip.days[dayIndex]) {
@@ -160,22 +163,31 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return days;
     });
-  };
+  }, [updateDaysForTrip]);
+
+  const contextValue = useMemo<TripContextType>(() => ({
+    currentTripId,
+    currentTrip: trip,
+    setTripId,
+    allTrips: ALL_TRIPS_LIST,
+    addItineraryItem,
+    updateItineraryItem,
+    deleteItineraryItem,
+    moveItineraryItem,
+    resetItineraryDay
+  }), [
+    currentTripId,
+    trip,
+    setTripId,
+    addItineraryItem,
+    updateItineraryItem,
+    deleteItineraryItem,
+    moveItineraryItem,
+    resetItineraryDay
+  ]);
 
   return (
-    <TripContext.Provider
-      value={{
-        currentTripId,
-        currentTrip: trip,
-        setTripId,
-        allTrips: Object.values(TRIPS),
-        addItineraryItem,
-        updateItineraryItem,
-        deleteItineraryItem,
-        moveItineraryItem,
-        resetItineraryDay
-      }}
-    >
+    <TripContext.Provider value={contextValue}>
       {children}
     </TripContext.Provider>
   );

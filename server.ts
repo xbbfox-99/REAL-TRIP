@@ -15,13 +15,20 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '25mb' }));
 
-// Initialize Gemini client server-side
+// Initialize Gemini client server-side (cache default instance when using env key)
+let cachedDefaultClient: { key: string; client: GoogleGenAI } | null = null;
+
 function getGeminiClient(customKey?: string): GoogleGenAI {
-  const apiKey = (customKey && customKey.trim()) || process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || process.env.API_KEY;
+  const trimmedCustom = customKey?.trim();
+  const envKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || process.env.API_KEY;
+  const apiKey = trimmedCustom || envKey;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not defined on the server.');
   }
-  return new GoogleGenAI({
+  if (!trimmedCustom && cachedDefaultClient && cachedDefaultClient.key === apiKey) {
+    return cachedDefaultClient.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -29,6 +36,10 @@ function getGeminiClient(customKey?: string): GoogleGenAI {
       },
     },
   });
+  if (!trimmedCustom) {
+    cachedDefaultClient = { key: apiKey, client };
+  }
+  return client;
 }
 
 // Helper to clean JSON strings
@@ -37,13 +48,26 @@ function cleanJsonString(str: string): string {
 }
 
 const DEFAULT_MODEL = 'gemini-3.8-flash';
+const GEMINI_TIMEOUT_MS = 60_000;
 
-async function generateContentWithTimeout(ai: GoogleGenAI, params: any) {
+async function generateContentWithTimeout(ai: GoogleGenAI, params: any, timeoutMs = GEMINI_TIMEOUT_MS) {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error('SERVER_GEMINI_TIMEOUT'));
+    }, timeoutMs);
+  });
+
   try {
-    return await ai.models.generateContent({ ...params, model: DEFAULT_MODEL });
+    return await Promise.race([
+      ai.models.generateContent({ ...params, model: DEFAULT_MODEL }),
+      timeoutPromise,
+    ]);
   } catch (err: any) {
     console.error(`Gemini model ${DEFAULT_MODEL} error:`, err.message || err);
     throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
@@ -78,6 +102,11 @@ app.post('/api/gemini/guide-stream', async (req, res) => {
     return;
   }
 
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -96,16 +125,21 @@ app.post('/api/gemini/guide-stream', async (req, res) => {
     const stream = await generateContentStreamWithFallback(ai, { contents: prompt });
 
     for await (const chunk of stream) {
+      if (clientClosed) break;
       if (chunk.text) {
         res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
       }
     }
-    res.write('data: [DONE]\n\n');
-    res.end();
+    if (!clientClosed) {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
   } catch (error: any) {
     console.error('Server Guide Stream Error:', error);
-    res.write(`data: ${JSON.stringify({ error: error.message || 'Guide generation error' })}\n\n`);
-    res.end();
+    if (!clientClosed) {
+      res.write(`data: ${JSON.stringify({ error: error.message || 'Guide generation error' })}\n\n`);
+      res.end();
+    }
   }
 });
 
@@ -272,6 +306,9 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found' });
+    });
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distPath, 'index.html'));

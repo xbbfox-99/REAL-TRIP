@@ -1,8 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Lock, KeyRound, Loader2 } from 'lucide-react';
-import { auth } from '../lib/firebase';
-import { signInAnonymously } from 'firebase/auth';
 
 const INVITE_CODE = "KARINA";
 
@@ -59,7 +57,7 @@ export function LoginGuard({ children }: { children: React.ReactNode }) {
           </div>
           <div className="space-y-2">
             <h1 className="text-3xl font-black uppercase tracking-tighter leading-none">受限區域</h1>
-            <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-[0.3em] font-sans">Restricted Access // Osaka 2026</p>
+            <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-[0.3em] font-sans">Restricted Access // Travel 2026</p>
           </div>
         </div>
 

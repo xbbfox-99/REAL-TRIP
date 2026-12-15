@@ -59,11 +59,9 @@ export const EditItineraryModal: React.FC<EditItineraryModalProps> = ({
     }
   }, [item, isOpen]);
 
-  if (!isOpen || !item) return null;
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (!item || !title.trim()) return;
 
     const tagCategory: TagType['type'] = type === 'food' ? 'food' : type === 'sight' ? 'sight' : 'buy';
 
@@ -76,6 +74,7 @@ export const EditItineraryModal: React.FC<EditItineraryModalProps> = ({
 
     // Build clean item object WITHOUT undefined properties
     const updatedItem: ItineraryItem = {
+      ...(item.id ? { id: item.id } : {}),
       title: title.trim(),
       type,
       icon: icon || '📍',
@@ -97,6 +96,7 @@ export const EditItineraryModal: React.FC<EditItineraryModalProps> = ({
 
   return (
     <AnimatePresence>
+      {isOpen && item && (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
         <motion.div
           initial={{ opacity: 0 }}
@@ -282,6 +282,7 @@ export const EditItineraryModal: React.FC<EditItineraryModalProps> = ({
           </div>
         </motion.div>
       </div>
+      )}
     </AnimatePresence>
   );
 };

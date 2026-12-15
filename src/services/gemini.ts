@@ -1,5 +1,3 @@
-import preGeneratedGuides from '../data/preGeneratedGuides.json';
-
 export interface ScannedReceipt {
   date: string;
   store: string;
@@ -7,6 +5,19 @@ export interface ScannedReceipt {
   preTaxAmount?: number;
   items: { name: string; translatedName: string; price: number }[];
 }
+
+let cachedGuidesMap: Record<string, string> | null = null;
+
+async function loadPreGeneratedGuides(): Promise<Record<string, string>> {
+  if (cachedGuidesMap) return cachedGuidesMap;
+  const mod = await import('../data/preGeneratedGuides.json');
+  cachedGuidesMap = (mod.default || mod) as Record<string, string>;
+  return cachedGuidesMap;
+}
+
+const GENERIC_STOP_TITLES = new Set([
+  '早餐', '午餐', '晚餐', '宵夜', '逛街', '出發', '離開', '退房', '起床', '休息', '回程', '咖啡', '餐廳'
+]);
 
 export function buildFallbackGuide(title: string, query?: string): string {
   const cleanTitle = title
@@ -32,11 +43,11 @@ ${cleanTitle || title} 是${isJeju ? '韓國濟州島' : '旅遊行程'}中極�
 💡 **旅遊小祕訣**
 - **營業與候位**：熱門時段人潮較多，建議提早抵達或使用 KakaoMap / Naver Map / CatchTable 查看即時營業與候位資訊。
 - **行程穿著**：若包含戶外步道或海岸地形，建議穿著舒適平底鞋並帶齊相機與隨身必備品。
-- **導航導引**：建議事先儲存韓文地點名稱或電話號碼，輸入車載導航更為精準流暢！`;
+- **導航導引**：建議事先儲存當地地點名稱或電話號碼，輸入導航更為精準流暢！`;
 }
 
-export function getPreGeneratedGuide(title: string, query: string): string | null {
-  const guideMap = preGeneratedGuides as Record<string, string>;
+export async function getPreGeneratedGuide(title: string, query: string): Promise<string | null> {
+  const guideMap = await loadPreGeneratedGuides();
   const exactKey = `${title}_${query}`;
   if (guideMap[exactKey]) return guideMap[exactKey];
 
@@ -51,10 +62,15 @@ export function getPreGeneratedGuide(title: string, query: string): string | nul
 
   if (guideMap[cleanTitle]) return guideMap[cleanTitle];
 
+  // Avoid overly broad substring matches for short or generic titles
+  if (cleanTitle.length < 3 || GENERIC_STOP_TITLES.has(cleanTitle)) {
+    return null;
+  }
+
   // Fuzzy match against existing keys
   for (const [k, val] of Object.entries(guideMap)) {
     if (k === exactKey || k === title || k === cleanTitle) return val;
-    const [kTitle, kQuery] = k.split('_');
+    const [kTitle] = k.split('_');
     if (kTitle) {
       const cleanKTitle = kTitle
         .replace(/\(.*?\)/g, '')
@@ -62,7 +78,11 @@ export function getPreGeneratedGuide(title: string, query: string): string | nul
         .replace(/^(早餐:|午餐:|晚餐:|出發|前往|住宿:|\d+\.)\s*/, '')
         .trim();
 
-      if (cleanKTitle && cleanTitle && (cleanKTitle.includes(cleanTitle) || cleanTitle.includes(cleanKTitle))) {
+      if (
+        cleanKTitle.length >= 3 &&
+        !GENERIC_STOP_TITLES.has(cleanKTitle) &&
+        (cleanKTitle.includes(cleanTitle) || cleanTitle.includes(cleanKTitle))
+      ) {
         return val;
       }
     }
@@ -72,16 +92,20 @@ export function getPreGeneratedGuide(title: string, query: string): string | nul
 }
 
 export async function getDestinationGuideStream(
-  title: string, 
+  title: string,
   query: string,
-  onChunk: (chunk: string) => void
+  onChunk: (chunk: string) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   // Check pre-generated guides first
-  const cached = getPreGeneratedGuide(title, query);
+  const cached = await getPreGeneratedGuide(title, query);
+  if (signal?.aborted) return;
   if (cached) {
     onChunk(cached);
     return;
   }
+
+  let receivedAnyChunk = false;
 
   try {
     const response = await fetch('/api/gemini/guide-stream', {
@@ -89,16 +113,14 @@ export async function getDestinationGuideStream(
       headers: {
         'Content-Type': 'application/json',
       },
+      signal,
       body: JSON.stringify({ title, query }),
     });
 
-    if (!response.ok) {
-      console.warn(`Guide API returned status ${response.status}. Using fallback guide.`);
-      onChunk(buildFallbackGuide(title, query));
-      return;
-    }
+    if (signal?.aborted) return;
 
-    if (!response.body) {
+    if (!response.ok || !response.body) {
+      console.warn(`Guide API returned status ${response.status}. Using fallback guide.`);
       onChunk(buildFallbackGuide(title, query));
       return;
     }
@@ -107,42 +129,53 @@ export async function getDestinationGuideStream(
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done || signal?.aborted) break;
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
 
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('data: ')) {
-          const dataStr = trimmed.slice(6).trim();
-          if (dataStr === '[DONE]') {
-            return;
-          }
-          try {
-            const parsed = JSON.parse(dataStr);
-            if (parsed.text) {
-              onChunk(parsed.text);
-            } else if (parsed.error) {
-              onChunk(buildFallbackGuide(title, query));
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('data: ')) {
+            const dataStr = trimmed.slice(6).trim();
+            if (dataStr === '[DONE]') {
+              return;
             }
-          } catch {
-            // Raw text chunk pass-through
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed.text) {
+                receivedAnyChunk = true;
+                onChunk(parsed.text);
+              } else if (parsed.error) {
+                if (!receivedAnyChunk) {
+                  onChunk(buildFallbackGuide(title, query));
+                }
+                return;
+              }
+            } catch {
+              // Raw text chunk pass-through
+            }
           }
         }
       }
+    } finally {
+      reader.releaseLock();
     }
   } catch (error: any) {
+    if (error?.name === 'AbortError' || signal?.aborted) return;
     console.error('Gemini Guide Stream Client Error:', error);
-    onChunk(buildFallbackGuide(title, query));
+    if (!receivedAnyChunk) {
+      onChunk(buildFallbackGuide(title, query));
+    }
   }
 }
 
 export async function getDestinationGuide(title: string, query: string): Promise<string> {
-  const cached = getPreGeneratedGuide(title, query);
+  const cached = await getPreGeneratedGuide(title, query);
   if (cached) {
     return cached;
   }
